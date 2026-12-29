@@ -1,0 +1,378 @@
+package com.kazaba.memoryram;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.*;
+import org.json.*;
+import java.io.*;
+import java.util.*;
+
+public class MainActivity extends Activity {
+    static class Phone { String name, brand, chipset, os; List<double[]> variants = new ArrayList<>(); }
+    static class Chip { String code, type, tech, dram, mfr, source; double storage; Double ram; Integer balls; boolean verified; }
+
+    List<Phone> phones = new ArrayList<>();
+    List<Chip> chips = new ArrayList<>();
+    List<Object> shown = new ArrayList<>();
+    ArrayAdapter<String> adapter;
+    List<String> rows = new ArrayList<>();
+    Spinner storageSpin, ramSpin, brandSpin;
+    EditText search;
+    TextView count;
+    int mode = 0; //0 phones by category,1 phone search,2 chip search
+    SharedPreferences prefs;
+
+    String fmt(double v) {
+        if (v < 1) return ((int) Math.round(v * 1024)) + "MB";
+        if (v == Math.floor(v)) return ((int) v) + "";
+        return v + "";
+    }
+    String cat(double s, double r) { return fmt(s) + "+" + fmt(r); }
+    String fmtGB(double v) { return v >= 1024 ? fmt(v / 1024) + "TB" : fmt(v) + "GB"; }
+    boolean combined(Chip c) { return c.type.equals("eMCP") || c.type.equals("uMCP"); }
+    String chipSpec(Chip c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(c.mfr).append(" • ").append(c.type).append(" • ").append(fmtGB(c.storage));
+        if (c.ram != null) sb.append(" + رام ").append(fmtGB(c.ram)).append(" (مدمج)");
+        else if (combined(c)) sb.append(" (مدمج، الرام غير مسجل)");
+        else sb.append(" (منفصل)");
+        if (!c.tech.isEmpty() && !c.tech.equals(c.type)) sb.append(" • ").append(c.tech);
+        if (!c.dram.isEmpty()) sb.append(" • ").append(c.dram);
+        if (c.balls != null) sb.append(" • ").append(c.balls).append(" كرة");
+        return sb.toString();
+    }
+    String norm(String t) { return t.toLowerCase(Locale.ROOT).replace("-", "").replace(" ", ""); }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        prefs = getSharedPreferences("local", MODE_PRIVATE);
+        loadData(); loadLocal();
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(24, 24, 24, 24);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+        TextView title = new TextView(this);
+        title.setText("فئات الذاكرة والرام");
+        title.setTextSize(24); title.setGravity(Gravity.CENTER);
+        root.addView(title);
+        TextView sub = new TextView(this);
+        sub.setText(phones.size() + " جوال • " + chips.size() + " شريحة ذاكرة • يعمل دون اتصال");
+        sub.setGravity(Gravity.CENTER); root.addView(sub);
+
+        LinearLayout tabs = new LinearLayout(this);
+        String[] tabNames = {"حسب الفئة", "بحث جوال", "بحث شريحة"};
+        for (int i = 0; i < 3; i++) {
+            final int m = i;
+            Button btn = new Button(this); btn.setText(tabNames[i]);
+            btn.setOnClickListener(v -> { mode = m; refresh(); });
+            tabs.addView(btn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        root.addView(tabs);
+
+        search = new EditText(this);
+        search.setHint("ابحث: جوال، أو شريحة مثل KMDX60018M أو JZ103 أو Micron");
+        root.addView(search);
+        search.addTextChangedListener(new TextWatcher() {
+            public void afterTextChanged(Editable e) { refresh(); }
+            public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+            public void onTextChanged(CharSequence s, int a, int c, int d) {}
+        });
+
+        LinearLayout sels = new LinearLayout(this);
+        storageSpin = spinner(sels, storages());
+        ramSpin = spinner(sels, rams());
+        brandSpin = spinner(sels, brands());
+        root.addView(sels);
+
+        LinearLayout adds = new LinearLayout(this);
+        Button addPhone = new Button(this); addPhone.setText("＋ إضافة جوال");
+        addPhone.setOnClickListener(v -> addPhoneDialog());
+        Button addChip = new Button(this); addChip.setText("＋ إضافة شريحة");
+        addChip.setOnClickListener(v -> addChipDialog());
+        adds.addView(addPhone, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        adds.addView(addChip, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(adds);
+
+        count = new TextView(this); count.setTextSize(16); root.addView(count);
+        ListView list = new ListView(this);
+        adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows);
+        list.setAdapter(adapter);
+        root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        list.setOnItemClickListener((p, v, pos, id) -> {
+            Object o = shown.get(pos);
+            if (o instanceof Phone) phoneDialog((Phone) o); else chipDialog((Chip) o);
+        });
+        setContentView(root);
+        // default 64+4
+        select(storageSpin, "64"); select(ramSpin, "4");
+        refresh();
+    }
+
+    Spinner spinner(LinearLayout parent, List<String> items) {
+        Spinner s = new Spinner(this);
+        s.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, items));
+        s.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int i, long id) { refresh(); }
+            public void onNothingSelected(AdapterView<?> p) {}
+        });
+        parent.addView(s, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        return s;
+    }
+    void select(Spinner s, String val) {
+        for (int i = 0; i < s.getAdapter().getCount(); i++)
+            if (val.equals(s.getAdapter().getItem(i))) { s.setSelection(i); return; }
+    }
+    List<String> storages() {
+        TreeSet<Double> set = new TreeSet<>();
+        for (Phone p : phones) for (double[] v : p.variants) set.add(v[0]);
+        List<String> out = new ArrayList<>(); out.add("الذاكرة: الكل");
+        for (double d : set) out.add(fmt(d));
+        return out;
+    }
+    List<String> rams() {
+        TreeSet<Double> set = new TreeSet<>();
+        for (Phone p : phones) for (double[] v : p.variants) set.add(v[1]);
+        List<String> out = new ArrayList<>(); out.add("الرام: الكل");
+        for (double d : set) out.add(fmt(d));
+        return out;
+    }
+    List<String> brands() {
+        TreeSet<String> set = new TreeSet<>();
+        for (Phone p : phones) set.add(p.brand);
+        List<String> out = new ArrayList<>(); out.add("الشركة: الكل"); out.addAll(set);
+        return out;
+    }
+    Double selVal(Spinner s) {
+        String t = (String) s.getSelectedItem();
+        if (t == null || t.contains("الكل")) return null;
+        try {
+            if (t.endsWith("MB")) return Double.parseDouble(t.replace("MB", "")) / 1024;
+            return Double.parseDouble(t);
+        } catch (Exception e) { return null; }
+    }
+
+    void refresh() {
+        if (adapter == null) return;
+        rows.clear(); shown.clear();
+        String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        if (mode == 2) {
+            String nq = norm(q);
+            Map<String, Integer> byMfr = new TreeMap<>();
+            for (Chip c : chips) {
+                String hay = norm(c.code + " " + c.mfr + " " + c.type + " " + c.tech);
+                if (!nq.isEmpty() && !hay.contains(nq)) continue;
+                shown.add(c);
+                rows.add(c.code + "\n" + chipSpec(c));
+                byMfr.put(c.mfr, byMfr.getOrDefault(c.mfr, 0) + 1);
+            }
+            StringBuilder cb = new StringBuilder("الشرائح: " + shown.size());
+            for (Map.Entry<String, Integer> e : byMfr.entrySet())
+                cb.append("  •  ").append(e.getKey()).append(" ").append(e.getValue());
+            count.setText(cb.toString());
+        } else {
+            Double st = selVal(storageSpin), rm = selVal(ramSpin);
+            String brand = (String) brandSpin.getSelectedItem();
+            for (Phone p : phones) {
+                if (brand != null && !brand.contains("الكل") && !p.brand.equals(brand)) continue;
+                if (mode == 1 && !q.isEmpty() && !p.name.toLowerCase(Locale.ROOT).contains(q)) continue;
+                boolean match = false;
+                for (double[] v : p.variants)
+                    if ((st == null || v[0] == st) && (rm == null || v[1] == rm)) { match = true; break; }
+                if (mode == 0 && !match) continue;
+                if (mode == 1 && q.isEmpty() && !match) continue;
+                shown.add(p);
+                StringBuilder sb = new StringBuilder();
+                for (double[] v : p.variants) { if (sb.length() > 0) sb.append("، "); sb.append(cat(v[0], v[1])); }
+                rows.add(p.name + "\n" + sb);
+            }
+            count.setText("الجوالات: " + shown.size()
+                    + (st != null && rm != null ? "  (فئة " + cat(st, rm) + ")" : ""));
+        }
+        adapter.notifyDataSetChanged();
+    }
+
+    List<Chip> matchingChips(double s, double r) {
+        List<Chip> out = new ArrayList<>();
+        for (Chip c : chips)
+            if (c.storage == s && (c.ram != null ? c.ram == r : !combined(c))) out.add(c);
+        return out;
+    }
+
+    void phoneDialog(Phone p) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("الشركة: ").append(p.brand).append("\n");
+        if (!p.chipset.isEmpty()) sb.append("المعالج: ").append(p.chipset).append("\n");
+        if (!p.os.isEmpty()) sb.append("النظام: ").append(p.os).append("\n");
+        sb.append("\nالفئات:\n");
+        for (double[] v : p.variants) sb.append("• ").append(cat(v[0], v[1])).append("\n");
+        String recorded = prefs.getString("chip_" + p.name, "");
+        sb.append("\nشريحة الذاكرة الداخلية:\n");
+        if (!recorded.isEmpty()) sb.append("مسجلة عندك: ").append(recorded).append("\n");
+        else sb.append("غير مؤكدة — لا يوجد ربط موثق برقم شريحة المصنع لهذا الموديل.\n");
+        sb.append("\nشرائح مطابقة للفئة (غير مؤكدة لهذا الجهاز بعينه):\n");
+        TreeSet<String> seen = new TreeSet<>();
+        for (double[] v : p.variants)
+            for (Chip c : matchingChips(v[0], v[1]))
+                if (seen.add(c.code))
+                    sb.append("• ").append(c.code).append(" — ").append(chipSpec(c)).append("\n");
+        if (seen.isEmpty()) sb.append("لا شرائح مطابقة مسجلة لهذه الفئة.\n");
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this); tv.setText(sb.toString()); tv.setPadding(32, 16, 32, 16);
+        tv.setTextIsSelectable(true); sv.addView(tv);
+        new AlertDialog.Builder(this).setTitle(p.name).setView(sv)
+            .setPositiveButton("إغلاق", null)
+            .setNeutralButton("تسجيل شريحة وجدتها", (d, w) -> recordChipDialog(p))
+            .show();
+    }
+
+    void recordChipDialog(Phone p) {
+        EditText et = new EditText(this);
+        et.setHint("رقم الشريحة كما وجدته على البورد");
+        et.setText(prefs.getString("chip_" + p.name, ""));
+        new AlertDialog.Builder(this).setTitle("شريحة " + p.name).setView(et)
+            .setPositiveButton("حفظ", (d, w) -> {
+                prefs.edit().putString("chip_" + p.name, et.getText().toString().trim()).apply();
+                Toast.makeText(this, "تم الحفظ", Toast.LENGTH_SHORT).show();
+            }).setNegativeButton("إلغاء", null).show();
+    }
+
+    void chipDialog(Chip c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(chipSpec(c)).append("\n");
+        if (c.code.startsWith("JZ"))
+            sb.append("JZ هو كود FBGA المطبوع على شريحة Micron نفسها، وليس شركة مستقلة.\n");
+        String src = c.source.equals("mic-jz") ? "مرجع أكواد MIC Solutions (كود مطبوع Micron)"
+            : c.source.equals("user-table") ? "جدولك المعتمد"
+            : c.source.equals("catalog") ? "كتالوج شرائح" : c.source;
+        sb.append("المصدر: ").append(src).append(c.verified ? " (موثقة)" : "").append("\n");
+        String base = c.code.contains("-") ? c.code.substring(0, c.code.indexOf('-')) : c.code;
+        StringBuilder vars = new StringBuilder();
+        for (Chip o : chips)
+            if (o != c && o.code.startsWith(base + "-")) vars.append("• ").append(o.code).append("\n");
+        if (vars.length() > 0)
+            sb.append("\nإصدارات قريبة تختلف باللاحقة بعد الشرطة (ليست مكررة؛ اللاحقة قد تعني درجة/حرارة/مراجعة):\n").append(vars);
+        int n = 0;
+        if (c.ram != null) for (Phone p : phones)
+            for (double[] v : p.variants) if (v[0] == c.storage && v[1] == c.ram) { n++; break; }
+        if (c.ram != null) sb.append("\nجوالات فئتها ").append(cat(c.storage, c.ram)).append(": ").append(n)
+            .append("\n(مطابقة فئة، ليست تأكيداً أنها داخل جهاز بعينه)");
+        new AlertDialog.Builder(this).setTitle(c.code).setMessage(sb.toString())
+            .setPositiveButton("إغلاق", null)
+            .setNeutralButton("عرض جوالات الفئة", (d, w) -> {
+                mode = 0; select(storageSpin, fmt(c.storage));
+                if (c.ram != null) select(ramSpin, fmt(c.ram));
+                refresh();
+            }).show();
+    }
+
+    void addPhoneDialog() {
+        LinearLayout ll = new LinearLayout(this); ll.setOrientation(LinearLayout.VERTICAL);
+        EditText name = field(ll, "اسم الجوال"), st = field(ll, "الذاكرة GB مثل 64"), rm = field(ll, "الرام GB مثل 4");
+        new AlertDialog.Builder(this).setTitle("إضافة جوال").setView(ll)
+            .setPositiveButton("حفظ", (d, w) -> {
+                try {
+                    Phone p = new Phone();
+                    p.name = name.getText().toString().trim();
+                    p.brand = p.name.split(" ")[0]; p.chipset = ""; p.os = "";
+                    double s = Double.parseDouble(st.getText().toString()), r = Double.parseDouble(rm.getText().toString());
+                    p.variants.add(new double[]{s, r});
+                    phones.add(0, p); saveLocalPhone(p); refresh();
+                } catch (Exception e) { Toast.makeText(this, "أدخل أرقاماً صحيحة", Toast.LENGTH_SHORT).show(); }
+            }).setNegativeButton("إلغاء", null).show();
+    }
+    void addChipDialog() {
+        LinearLayout ll = new LinearLayout(this); ll.setOrientation(LinearLayout.VERTICAL);
+        EditText code = field(ll, "رقم الشريحة"), type = field(ll, "النوع eMCP/uMCP/eMMC/UFS"),
+                 st = field(ll, "الذاكرة GB"), rm = field(ll, "الرام GB (اتركه فارغاً للمنفصل)"),
+                 balls = field(ll, "الكرات (اختياري)");
+        new AlertDialog.Builder(this).setTitle("إضافة شريحة").setView(ll)
+            .setPositiveButton("حفظ", (d, w) -> {
+                try {
+                    Chip c = new Chip();
+                    c.code = code.getText().toString().trim(); c.type = type.getText().toString().trim();
+                    c.storage = Double.parseDouble(st.getText().toString());
+                    String r = rm.getText().toString().trim();
+                    c.ram = r.isEmpty() ? null : Double.parseDouble(r);
+                    String bl = balls.getText().toString().trim();
+                    c.balls = bl.isEmpty() ? null : Integer.parseInt(bl);
+                    c.tech = ""; c.dram = ""; c.mfr = ""; c.source = "إضافة محلية"; c.verified = false;
+                    chips.add(0, c); saveLocalChip(c); refresh();
+                } catch (Exception e) { Toast.makeText(this, "أدخل بيانات صحيحة", Toast.LENGTH_SHORT).show(); }
+            }).setNegativeButton("إلغاء", null).show();
+    }
+    EditText field(LinearLayout ll, String hint) {
+        EditText et = new EditText(this); et.setHint(hint); ll.addView(et); return et;
+    }
+    void saveLocalPhone(Phone p) {
+        try {
+            JSONArray a = new JSONArray(prefs.getString("phones", "[]"));
+            JSONArray v = new JSONArray(); v.put(p.variants.get(0)[0]); v.put(p.variants.get(0)[1]);
+            JSONArray vs = new JSONArray(); vs.put(v);
+            a.put(new JSONArray().put(p.name).put(p.brand).put("").put("").put(vs));
+            prefs.edit().putString("phones", a.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+    void saveLocalChip(Chip c) {
+        try {
+            JSONArray a = new JSONArray(prefs.getString("chips", "[]"));
+            JSONObject o = new JSONObject();
+            o.put("code", c.code); o.put("type", c.type); o.put("storage", c.storage);
+            o.put("ram", c.ram == null ? JSONObject.NULL : c.ram);
+            o.put("balls", c.balls == null ? JSONObject.NULL : c.balls);
+            o.put("tech", ""); o.put("dram", ""); o.put("mfr", ""); o.put("source", "إضافة محلية"); o.put("verified", false);
+            a.put(o); prefs.edit().putString("chips", a.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+    void loadLocal() {
+        try {
+            JSONArray a = new JSONArray(prefs.getString("phones", "[]"));
+            for (int i = 0; i < a.length(); i++) phones.add(0, parsePhone(a.getJSONArray(i)));
+            JSONArray ca = new JSONArray(prefs.getString("chips", "[]"));
+            for (int i = 0; i < ca.length(); i++) chips.add(0, parseChip(ca.getJSONObject(i)));
+        } catch (Exception ignored) {}
+    }
+    Phone parsePhone(JSONArray a) throws Exception {
+        Phone p = new Phone();
+        p.name = a.getString(0); p.brand = a.getString(1); p.chipset = a.getString(2); p.os = a.getString(3);
+        JSONArray vs = a.getJSONArray(4);
+        for (int i = 0; i < vs.length(); i++) {
+            JSONArray v = vs.getJSONArray(i);
+            p.variants.add(new double[]{v.getDouble(0), v.getDouble(1)});
+        }
+        return p;
+    }
+    Chip parseChip(JSONObject o) throws Exception {
+        Chip c = new Chip();
+        c.code = o.getString("code"); c.type = o.optString("type"); c.storage = o.optDouble("storage", 0);
+        c.ram = o.isNull("ram") ? null : o.getDouble("ram");
+        c.balls = o.isNull("balls") ? null : o.getInt("balls");
+        c.tech = o.optString("tech"); c.dram = o.optString("dram"); c.mfr = o.optString("mfr");
+        c.source = o.optString("source"); c.verified = o.optBoolean("verified");
+        return c;
+    }
+    void loadData() {
+        try {
+            InputStream in = getAssets().open("data.json");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536]; int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            JSONObject root = new JSONObject(bos.toString("UTF-8"));
+            JSONArray pa = root.getJSONArray("phones");
+            for (int i = 0; i < pa.length(); i++) phones.add(parsePhone(pa.getJSONArray(i)));
+            JSONArray ca = root.getJSONArray("chips");
+            for (int i = 0; i < ca.length(); i++)
+                try { chips.add(parseChip(ca.getJSONObject(i))); } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Toast.makeText(this, "تعذر تحميل البيانات", Toast.LENGTH_LONG).show();
+        }
+    }
+}
